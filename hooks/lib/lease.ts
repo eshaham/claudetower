@@ -46,3 +46,46 @@ export async function holdLease(
   await file.settle();
   return (await file.read())?.id === self;
 }
+
+export type PublishWatch = {
+  requested: (now: number) => void;
+  published: () => void;
+  waitedMs: (now: number) => number;
+  isStuck: (now: number) => boolean;
+};
+
+export function publishWatch(deadlineMs: number): PublishWatch {
+  let waitingSince: number | null = null;
+  const waitedMs = (now: number) =>
+    waitingSince === null ? 0 : now - waitingSince;
+  return {
+    requested: (now) => {
+      waitingSince ??= now;
+    },
+    published: () => {
+      waitingSince = null;
+    },
+    waitedMs,
+    isStuck: (now) => waitedMs(now) > deadlineMs,
+  };
+}
+
+export const releaseLease = (file: LeaseFile, self: string, version = 0) =>
+  file.write({ id: self, at: 0, version });
+
+export async function keepLeading(
+  file: LeaseFile,
+  self: string,
+  now: number,
+  expiresAfterMs: number,
+  version: number,
+  watch: PublishWatch,
+) {
+  if (watch.isStuck(now) && (await file.read())?.id === self) {
+    await releaseLease(file, self, version);
+    return "stuck";
+  }
+  return (await holdLease(file, self, now, expiresAfterMs, version))
+    ? "lead"
+    : "follow";
+}
