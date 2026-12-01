@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 import type { EngineInterface } from "claude-code";
@@ -92,6 +93,12 @@ export const fakeEngine = () => {
         };
       },
       read: async (path: string) => readFileSync(path, "utf8"),
+      list: async (path: string) =>
+        readdirSync(path, { withFileTypes: true }).map((entry) => ({
+          name: entry.name,
+          kind: entry.isDirectory() ? "dir" : "file",
+          mtimeMs: statSync(join(path, entry.name)).mtimeMs,
+        })),
     },
     process: {
       run: async (argv: string[]) => {
