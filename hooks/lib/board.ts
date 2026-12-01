@@ -34,6 +34,7 @@ import {
   LEGACY_ENDS_KEY,
   LOAD_DEBOUNCE_MS,
   MINUTE_MS,
+  PUBLISH_DEADLINE_MS,
 } from "./config";
 import type { PrStore, TicketStore } from "./enrich";
 import {
@@ -62,7 +63,7 @@ import {
   writeRanking,
 } from "./ranking";
 import type { LeaseFile } from "./lease";
-import { holdLease, isLease } from "./lease";
+import { isLease, keepLeading, publishWatch, releaseLease } from "./lease";
 import type { Live } from "./transcript";
 import {
   loadLive,
@@ -128,7 +129,9 @@ type Stores = {
 type Enriched = Live & { context: VerdictContext; ticket: string };
 
 const reading = new Set<string>();
-let isLoading = false;
+let loadRun = 0;
+let loadRuns = 0;
+const publishing = publishWatch(PUBLISH_DEADLINE_MS);
 let isDirty = false;
 let isLeader = false;
 let boardSeenAt = 0;
@@ -323,28 +326,31 @@ export async function load($: EngineInterface) {
     await followBoard($);
     return;
   }
-  if (isLoading) {
+  publishing.requested(Date.now());
+  if (loadRun) {
     isDirty = true;
     return;
   }
-  isLoading = true;
+  const run = ++loadRuns;
+  loadRun = run;
   try {
-    await loadAsLeader($);
+    await loadAsLeader($, run);
   } finally {
-    isLoading = false;
+    if (loadRun === run) loadRun = 0;
   }
-  if (isDirty) {
+  if (isDirty && !loadRun) {
     isDirty = false;
     await $.clock.sleep(LOAD_DEBOUNCE_MS);
     await load($);
   }
 }
 
-async function loadAsLeader($: EngineInterface) {
+async function loadAsLeader($: EngineInterface, run: number) {
   const now = Date.now();
   const live = await loadLive($, now);
   const { stores, enriched, built } = await build($, live, now);
-  await writeBoard($, built);
+  if (run !== loadRun || !isLeader) return;
+  if (await writeBoard($, built)) publishing.published();
   inBackground($, "projects", () => refreshProjects($, live));
   inBackground($, "tickets", () =>
     refreshTickets(
@@ -371,7 +377,7 @@ async function loadAsLeader($: EngineInterface) {
 }
 
 export async function loadOnChange($: EngineInterface) {
-  if (!isLeader || watched.length === 0 || isLoading) return;
+  if (!isLeader || watched.length === 0 || loadRun) return;
   const stats = await $.process.run(["/usr/bin/stat", "-f", "%Fm", ...watched]);
   const seen = stats.stdout;
   if (seen === lastSeen) return;
@@ -431,11 +437,7 @@ async function handOffBoard($: EngineInterface, card: SessionCard) {
   );
   handOffUntil = Date.now() + HAND_OFF_MS;
   isLeader = false;
-  await leaseFileOf($).write({
-    id: host.selfCliId,
-    at: 0,
-    version: LEADER_VERSION,
-  });
+  await releaseLease(leaseFileOf($), host.selfCliId, LEADER_VERSION);
 }
 
 export async function leaseTick($: EngineInterface) {
@@ -445,15 +447,31 @@ export async function leaseTick($: EngineInterface) {
     return;
   }
   const wasLeader = isLeader;
-  isLeader = await holdLease(
+  const now = Date.now();
+  const leading = await keepLeading(
     leaseFileOf($),
     host.selfCliId,
-    Date.now(),
+    now,
     LEASE_EXPIRES_MS,
     LEADER_VERSION,
+    publishing,
   );
+  if (leading === "stuck") {
+    log(
+      $,
+      `giving up the board: no refresh has published it for ${Math.round(publishing.waitedMs(now) / 1000)}s`,
+    );
+    isLeader = false;
+    loadRun = 0;
+    isDirty = false;
+    publishing.published();
+    handOffUntil = now + HAND_OFF_MS;
+    return;
+  }
+  isLeader = leading === "lead";
   if (!isLeader) return;
   if (!wasLeader) {
+    publishing.published();
     log($, "leading the board for this instance");
     await $.store.delete(instanceKey(LEGACY_ENDS_KEY));
   }
@@ -471,6 +489,7 @@ async function writeBoard($: EngineInterface, built: SessionCard[]) {
   const moved = await $.process.run(["/bin/mv", "-f", draft, path]);
   if (moved.exitCode !== 0)
     log($, `could not publish the board: ${moved.stderr.trim()}`);
+  return moved.exitCode === 0;
 }
 
 async function showCards($: EngineInterface, shown: SessionCard[]) {
