@@ -79,7 +79,10 @@ export type StartedSession = {
 };
 
 const IGNORED_STATUS = new Set(["?? node_modules", "?? node_modules/"]);
-const sessionFiles = new Map<string, { mtimeMs: number; file: SessionFile }>();
+const sessionFiles = new Map<
+  string,
+  { mtimeMs: number; file: SessionFile | null }
+>();
 const transcripts = new Map<string, TranscriptCache>();
 export const startedFrom = new Map<string, StartedSession[]>();
 
@@ -327,6 +330,15 @@ const recordStartedSessions = (files: SessionFile[], now: number) => {
   }
 };
 
+async function readSessionFile($: EngineInterface, path: string) {
+  try {
+    return JSON.parse(await $.fs.read(path)) as SessionFile;
+  } catch (error) {
+    log($, `skipping unreadable session file ${path}: ${String(error)}`);
+    return null;
+  }
+}
+
 export async function loadSessionFiles($: EngineInterface, now: number) {
   const listings = await Promise.all(
     (await sessionDirs($)).map(async (dir) =>
@@ -338,19 +350,22 @@ export async function loadSessionFiles($: EngineInterface, now: number) {
       .flat()
       .filter(
         ({ entry }) =>
-          entry.name.startsWith("local_") && now - entry.mtimeMs <= LOOKBACK_MS,
+          entry.name.startsWith("local_") &&
+          entry.name.endsWith(".json") &&
+          now - entry.mtimeMs <= LOOKBACK_MS,
       )
       .map(async ({ dir, entry }) => {
         const path = `${dir}/${entry.name}`;
         const cached = sessionFiles.get(path);
         if (cached?.mtimeMs === entry.mtimeMs) return cached.file;
-        const file = JSON.parse(await $.fs.read(path)) as SessionFile;
+        const file = await readSessionFile($, path);
         sessionFiles.set(path, { mtimeMs: entry.mtimeMs, file });
         return file;
       }),
   );
-  recordStartedSessions(files, now);
-  return files.filter((s) => !s.isArchived && s.cliSessionId && s.cwd);
+  const read = files.filter((file) => file !== null);
+  recordStartedSessions(read, now);
+  return read.filter((s) => !s.isArchived && s.cliSessionId && s.cwd);
 }
 
 const latestRunsOnly = (live: Live[]) => {
